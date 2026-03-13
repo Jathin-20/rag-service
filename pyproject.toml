@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "esther-rag-service"
+version = "0.1.0"
+description = "Esther RAG Service – Retrieval-Augmented Generation pipeline"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Esther Team"},
+]
+
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic-settings",
+    "azure-ai-documentintelligence",
+    "azure-identity",
+    "azure-core",
+    "langchain-openai",
+    "langchain-core",
+    "qdrant-client",
+    "docling",
+    "docling-core",
+    "sentence-transformers",
+    "numpy",
+    "python-multipart",
+    "aiofiles",
+    "beautifulsoup4",
+    "markdown",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "httpx",
+]
+
+[tool.setuptools.packages.find]
+include = ["api*", "core*", "services*", "tests*"]

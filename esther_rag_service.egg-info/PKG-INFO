@@ -1,0 +1,28 @@
+Metadata-Version: 2.4
+Name: esther-rag-service
+Version: 0.1.0
+Summary: Esther RAG Service – Retrieval-Augmented Generation pipeline
+Author: Esther Team
+License: MIT
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi
+Requires-Dist: uvicorn[standard]
+Requires-Dist: pydantic-settings
+Requires-Dist: azure-ai-documentintelligence
+Requires-Dist: azure-identity
+Requires-Dist: azure-core
+Requires-Dist: langchain-openai
+Requires-Dist: langchain-core
+Requires-Dist: qdrant-client
+Requires-Dist: docling
+Requires-Dist: docling-core
+Requires-Dist: sentence-transformers
+Requires-Dist: numpy
+Requires-Dist: python-multipart
+Requires-Dist: aiofiles
+Requires-Dist: beautifulsoup4
+Requires-Dist: markdown
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"
+Requires-Dist: httpx; extra == "dev"
