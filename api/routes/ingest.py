@@ -30,6 +30,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _assign_page_numbers(markdown: str) -> list[tuple[str, int]]:
+    pages = markdown.split("<!-- PageBreak -->")
+    return [(page.strip(), i + 1) for i, page in enumerate(pages)]
+
+
 @router.post("/upload/hybrid/parallel", response_model=IngestResponse, status_code=201, tags=["Document Upload"])
 async def upload_azure_chunked(
     collection_name: str = Form(...),
@@ -69,7 +74,7 @@ async def upload_azure_chunked(
     try:
         # ── 1. Save and Extract ──────────────────────────────────────
         file_path = await file_store.save_uploaded_file(file)
-        filename = file.filename or file_path.name
+        filename = file_path.name
         file_suffix = file_path.suffix.lower()
         uploaded_at = datetime.now(timezone.utc).isoformat()
         file_size_bytes = file_path.stat().st_size
@@ -79,7 +84,15 @@ async def upload_azure_chunked(
         # ── 2. Chunking ─────────────────────────────────────────────
         chunker = TableChunker() if ext_result.has_tables else HybridChunkerWrapper()
         parse_method = "table" if ext_result.has_tables else "hybrid"
-        chunks = await asyncio.to_thread(chunker.chunk, ext_result.content)
+        
+        pages = _assign_page_numbers(ext_result.content)
+        all_chunks = []
+        for page_text, page_num in pages:
+            page_chunks = await asyncio.to_thread(chunker.chunk, page_text)
+            for chunk in page_chunks:
+                chunk.metadata["page_number"] = page_num
+            all_chunks.extend(page_chunks)
+        chunks = all_chunks
 
         if not chunks:
             raise HTTPException(status_code=422, detail="No valid chunks produced.")
@@ -120,6 +133,7 @@ async def upload_azure_chunked(
                     "file_name": filename,
                     "collection_name": collection_name_clean,
                     "chunk_index": i,
+                    "page_number": chunks[i].metadata.get("page_number", 1),
                     "tenant_id": tenant_id_clean,
                     "document_id": document_id_clean,
                     "document_type": document_type_clean,
@@ -135,7 +149,7 @@ async def upload_azure_chunked(
             points.append(point)
 
         await qdrant.upsert_chunks(collection_name_clean, points)
-        await file_store.cleanup_file(file_path)
+        # await file_store.cleanup_file(file_path)  # <--- CRITICAL: Keep files for Vision Fallback!
 
         duration = time.perf_counter() - start_time
         return IngestResponse(

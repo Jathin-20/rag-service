@@ -74,10 +74,7 @@ class HybridSearcher:
             for pt in results.points:
                 payload = pt.payload or {}
                 # Capture all top-level fields for the SourceInfo response
-                meta = payload.get("metadata", {}).copy()
-                for top_key in ["file_name", "document_id", "tenant_id", "source", "document_type", "tags"]:
-                    if top_key in payload:
-                        meta[top_key] = payload[top_key]
+                meta = self._qdrant._sync_payload_to_metadata(payload)
 
                 scored.append(
                     ScoredChunk(

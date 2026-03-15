@@ -1,0 +1,49 @@
+"""AgenticQueryRouter — intent classifier using gpt-4o-mini (max_tokens=10)."""
+
+import asyncio
+import logging
+from typing import Any
+
+from langchain_core.messages import SystemMessage, HumanMessage
+
+logger = logging.getLogger(__name__)
+
+CLASSIFICATION_PROMPT = """\
+You are a query intent classifier for a benefits and HR document system.
+Classify the query into exactly one of: LOOKUP, AGGREGATION, COMPARISON
+
+LOOKUP = asking for one specific fact, value, definition, or a single person's rule (e.g., "What is the deductible?", "How much does a 50 year old pay?").
+AGGREGATION = asking for a list, a summary, or multiple items. ANY query containing plural nouns (e.g., "options", "coverages", "expenses", "benefits") or words like "all", "list", "what are the" MUST be classified as AGGREGATION.
+COMPARISON = comparing across multiple plans, tiers, or providers.
+
+Query: {query}
+
+Respond with exactly one word: LOOKUP, AGGREGATION, or COMPARISON."""
+
+VALID_INTENTS = {"LOOKUP", "AGGREGATION", "COMPARISON"}
+
+
+class AgenticQueryRouter:
+    """Classify user queries into retrieval intents via a single LLM call."""
+
+    def __init__(self, llm_model: Any) -> None:
+        self._model = llm_model
+
+    async def classify(self, query: str) -> str:
+        """Return one of LOOKUP, AGGREGATION, COMPARISON. Defaults to LOOKUP on failure."""
+
+        def _sync_classify() -> str:
+            try:
+                messages = [
+                    SystemMessage(content=CLASSIFICATION_PROMPT.format(query=query)),
+                ]
+                response = self._model.invoke(messages, max_tokens=10)
+                intent = response.content.strip().upper()
+                # Normalise: strip punctuation, take first word
+                intent = intent.split()[0].strip(".,;:!?\"'") if intent else ""
+                return intent if intent in VALID_INTENTS else "LOOKUP"
+            except Exception as exc:
+                logger.warning("Router classification failed, defaulting to LOOKUP: %s", exc)
+                return "LOOKUP"
+
+        return await asyncio.to_thread(_sync_classify)

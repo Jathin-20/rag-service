@@ -31,6 +31,8 @@ dependencies = [
     "aiofiles",
     "beautifulsoup4",
     "markdown",
+    "redis",
+    "pymupdf"
 ]
 
 [project.optional-dependencies]

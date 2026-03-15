@@ -55,6 +55,26 @@ async def lifespan(app: FastAPI):
     dependencies._new_reranker = NewCrossEncoderReranker()
     dependencies._query_expander = QueryExpander(llm_client=dependencies._llm_client)
 
+    from services.routing.router import AgenticQueryRouter
+    dependencies._query_router = AgenticQueryRouter(
+        llm_model=dependencies._llm_client._model,
+    )
+
+    from services.observability.audit_logger import QueryAuditLogger
+    dependencies._audit_logger = QueryAuditLogger(log_dir="logs")
+
+    from core.redis import redis_manager
+    from services.memory.conversation_store import ConversationStore
+    dependencies._conversation_store = ConversationStore(
+        redis_manager=redis_manager,
+        llm_client=dependencies._llm_client
+    )
+
+    from services.vision.fallback import VisionFallbackService
+    dependencies._vision_service = VisionFallbackService(
+        llm_client=dependencies._llm_client
+    )
+
     logger.info("Esther RAG Service started.")
     yield
 

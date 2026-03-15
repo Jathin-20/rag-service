@@ -1,9 +1,18 @@
-"""Route – POST /ask  (question answering)."""
+"""Route – POST /ask (question answering with agentic routing, timing, and enriched observability)."""
 
+import asyncio
+import logging
+import os
+import time
+import uuid
+import base64
+import fitz  # PyMuPDF
+import re
 from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException
 
-from api.models.query import QueryRequest, QueryResponse, SourceInfo
+from api.models.query import QueryRequest, QueryResponse, SourceItem, ContextChunk
 from dependencies import (
     get_searcher,
     get_embedder,
@@ -11,36 +20,87 @@ from dependencies import (
     get_query_expander,
     get_new_reranker,
     get_qdrant,
+    get_router,
+    get_audit_logger,
+    get_conversation_store,
+    get_vision_service,
 )
-from services.search.hybrid_search import HybridSearcher
-from services.query.expansion import QueryExpander
-from services.embedding.encoder import EmbeddingEncoder
-from core.llm import LLMClient
 from services.chunking.base import ScoredChunk
+from services.routing.strategies.lookup import LookupStrategy
+from services.routing.strategies.aggregation import AggregationStrategy
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
+
+async def get_page_image_base64(file_path: str, page_number: int) -> str | None:
+    """Renders a PDF page to a base64 image using PyMuPDF."""
+    try:
+        if not os.path.exists(file_path):
+            logger.error(f"PDF not found: {file_path}")
+            return None
+            
+        doc = fitz.open(file_path)
+        # fitz uses 0-indexed pages
+        page = doc.load_page(max(0, page_number - 1))
+        
+        # Render to a high-res pixmap
+        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))
+        img_bytes = pix.tobytes("jpg")
+        
+        doc.close()
+        return base64.b64encode(img_bytes).decode("utf-8")
+    except Exception as e:
+        logger.error(f"Error rendering PDF page {page_number} for {file_path}: {e}")
+        return None
+
+
 @router.post("/ask", response_model=QueryResponse, status_code=200, tags=["Question Answering"])
-async def ask_question(
+async def ask(
     request: QueryRequest,
     searcher: Any = Depends(get_searcher),
     embedder: Any = Depends(get_embedder),
     llm: Any = Depends(get_llm),
     reranker: Any = Depends(get_new_reranker),
     expander: Any = Depends(get_query_expander),
-    qdrant: Any = Depends(get_qdrant), # ADDED DEPENDENCY
+    qdrant: Any = Depends(get_qdrant),
+    query_router: Any = Depends(get_router),
+    audit_logger: Any = Depends(get_audit_logger),
+    conversation_store: Any = Depends(get_conversation_store),
+    vision_service: Any = Depends(get_vision_service),
 ) -> QueryResponse:
-    """v2.0 RAG query flow: expand -> hybrid search -> rerank -> SMALL-TO-BIG EXPANSION -> answer."""
+    """v3.0 RAG query flow with sub-stage timing and UI-compliant response."""
+
+    request_start = time.perf_counter()
+    query_id = str(uuid.uuid4())
+
+    # ── 1. Memory & Query Rewrite ─────────────────────────────────
+    final_query = request.query
+    query_rewritten = None
     
-    # ── 1. Build Filters ──────────────────────────────────────────
+    if request.session_id and request.session_id != "stateless":
+        history = await conversation_store.get_history(request.session_id)
+        if history:
+            rewritten = await conversation_store.rewrite_query(request.query, history)
+            if rewritten != request.query:
+                final_query = rewritten
+                query_rewritten = final_query
+                logger.info("Query rewritten: '%s' -> '%s'", request.query, final_query)
+
+    # ── 2. Build Filters ──────────────────────────────────────────
     strict_filters: dict[str, Any] = {}
-    for key, value in (("tenant_id", request.tenant_id), ("document_id", request.document_id), 
-                       ("file_name", request.file_name), ("source", request.source), 
-                       ("document_type", request.document_type)):
+    for key, value in (
+        ("tenant_id", request.tenant_id),
+        ("document_id", request.document_id),
+        ("file_name", request.file_name),
+        ("source", request.source),
+        ("document_type", request.document_type),
+    ):
         if value is not None:
             strict_filters[key] = value
 
-    if request.tags: strict_filters["tags"] = request.tags
+    if request.tags:
+        strict_filters["tags"] = request.tags
     if request.metadata_filters:
         for k, v in request.metadata_filters.items():
             strict_filters[f"metadata.{k}"] = v
@@ -48,99 +108,248 @@ async def ask_question(
     if not request.allow_unfiltered_search and not strict_filters:
         raise HTTPException(status_code=400, detail="Metadata filter required.")
 
-    # ── 2. Query Expansion & Search ───────────────────────────────
-    expanded_queries = await expander.expand(request.query)
-    fetch_limit = max(request.top_k * 4, 20)
+    # ── 2. Stage: Router + Initial Search (Parallel) ─────────────
+    # We time the whole block but capture individual ms if possible.
     
-    pool_dict = {}
-    for q in expanded_queries:
-        dense, sparse = await embedder.embed_query(q)
-        candidates = await searcher.search(
-            query_dense=dense, query_sparse=sparse,
-            collection=request.collection_name, top_k=fetch_limit, filters=strict_filters
-        )
-        for c in candidates:
-            key = f"{c.metadata.get('document_id', 'unknown')}_{c.index}"
-            if key not in pool_dict:
-                d = c.metadata.copy()
-                d["text"] = c.text
-                d["chunk_index"] = c.index
-                pool_dict[key] = d
+    async def _timed_router():
+        start = time.perf_counter()
+        intent = await query_router.classify(final_query)
+        return intent, int((time.perf_counter() - start) * 1000)
 
-    if not pool_dict:
-        raise HTTPException(status_code=404, detail="No matching context found.")
+    async def _run_search_inner() -> list[dict]:
+        expanded_queries = await expander.expand(final_query)
+        fetch_limit = max(request.top_k * 4, 20)
 
-    # ── 3. Rerank (Find the Needles) ──────────────────────────────
-    documents = list(pool_dict.values())
-    reranked = await reranker.rerank(request.query, documents, request.top_k)
-    if request.min_score is not None:
-        reranked = [d for d in reranked if d.get("cross_encoder_score", 0) >= request.min_score]
-
-    if not reranked:
-         raise HTTPException(status_code=404, detail="No chunks met score threshold.")
-
-    # ── 4. Small-to-Big Expansion (Grab the Haystack) ──────────────
-    macro_context_dict = {}
-    
-    for doc in reranked:
-        doc_id = doc.get("document_id")
-        c_index = doc.get("chunk_index")
-        
-        if doc_id and c_index is not None:
-            # Fetch +/- 2 chunks around the hit
-            window_payloads = await qdrant.get_chunk_window(
-                collection_name=request.collection_name,
-                document_id=doc_id,
-                center_index=c_index,
-                window_size=2
+        pool: dict[str, dict] = {}
+        for q in expanded_queries:
+            dense, sparse = await embedder.embed_query(q)
+            candidates = await searcher.search(
+                query_dense=dense,
+                query_sparse=sparse,
+                collection=request.collection_name,
+                top_k=fetch_limit,
+                filters=strict_filters,
             )
-            
-            # Deduplicate across the whole context window
-            for wp in window_payloads:
-                w_key = f"{doc_id}_{wp.get('chunk_index')}"
-                if w_key not in macro_context_dict:
-                    macro_context_dict[w_key] = wp
+            for c in candidates:
+                doc_id = c.metadata.get("document_id") or c.metadata.get("doc_id") or "unknown"
+                key = f"{doc_id}_{c.index}"
+                score = getattr(c, "score", 0.0)
+                if key not in pool or score > pool[key].get("_rrf_score", 0.0):
+                    d = c.metadata.copy()
+                    d["text"] = c.text
+                    d["chunk_index"] = c.index
+                    d["_rrf_score"] = score
+                    pool[key] = d
+        return sorted(pool.values(), key=lambda x: x.get("_rrf_score", 0.0), reverse=True)
 
-    # Sort all retrieved context by document and reading order
-    macro_docs = list(macro_context_dict.values())
-    macro_docs.sort(key=lambda x: (x.get("document_id", ""), x.get("chunk_index", 0)))
-
-    # Group adjacent chunks into readable blocks
-    stitched_blocks = []
-    current_block_text = ""
-    last_idx = -999
-    
-    for md in macro_docs:
-        idx = md.get("chunk_index", 0)
-        # If chunks are contiguous, combine them. Otherwise, start a new block.
-        if idx == last_idx + 1:
-            current_block_text += "\n" + md.get("text", "")
-        else:
-            if current_block_text:
-                stitched_blocks.append(current_block_text)
-            current_block_text = md.get("text", "")
-        last_idx = idx
-        
-    if current_block_text:
-        stitched_blocks.append(current_block_text)
-
-    # Convert back to ScoredChunk structure for the LLM
-    top_chunks = [ScoredChunk(text=text_block, index=i, metadata={}, score=1.0) 
-                  for i, text_block in enumerate(stitched_blocks)]
-
-    # ── 5. Final LLM Answer Generation ────────────────────────────
-    answer_text, used_llm = await llm.answer(request.query, top_chunks)
-
-    # Map the sources back to the ORIGINAL reranked hits (not the expanded window)
-    sources = [SourceInfo(file_name=d.get("file_name"), document_id=d.get("document_id"),
-                          tenant_id=d.get("tenant_id"), chunk_index=d.get("chunk_index"),
-                          score=round(float(d.get("cross_encoder_score", 0.0)), 4)) 
-               for d in reranked]
-
-    return QueryResponse(
-        answer=answer_text, collection=request.collection_name, matched_chunks=len(reranked),
-        filters_applied=strict_filters, sources=sources, used_llm=used_llm,
-        context=[{"text": c.text} for c in top_chunks] if request.include_context else None,
+    retrieval_start = time.perf_counter()
+    (intent, router_ms), search_results = await asyncio.gather(
+        _timed_router(),
+        _run_search_inner(),
     )
 
+    if not search_results:
+        retrieval_ms = int((time.perf_counter() - retrieval_start) * 1000)
+        await audit_logger.log(
+            query_id=query_id, query_raw=request.query, query_rewritten=query_rewritten,
+            intent=intent, strategy_used="none", confidence="LOW",
+            low_confidence_flag=True, escalated=True, chunks_retrieved=[],
+            answer="No results found.", latency_ms=int((time.perf_counter() - request_start) * 1000),
+            router_latency_ms=router_ms, retrieval_latency_ms=retrieval_ms,
+            session_id=request.session_id, tenant_id=request.tenant_id, user_role=request.user_role
+        )
+        raise HTTPException(status_code=404, detail="No matching context found.")
 
+    # ── 3. Stage: Retrieval (Strategy Dispatch) ──────────────────
+    if intent == "AGGREGATION":
+        strategy_used_name = "aggregation"
+        strategy = AggregationStrategy(reranker=reranker)
+        context_data: list[dict] = await strategy.execute(
+            query=final_query,
+            search_results=search_results,
+            filters=strict_filters,
+            collection_name=request.collection_name,
+            qdrant=qdrant,
+            top_k=request.top_k,
+        )
+    elif intent == "COMPARISON":
+        from services.routing.strategies.comparison import ComparisonStrategy
+        strategy_used_name = "comparison"
+        strategy = ComparisonStrategy(reranker=reranker)
+        context_data: list[dict] = await strategy.execute(
+            query=final_query,
+            embedder=embedder,
+            searcher=searcher,
+            qdrant=qdrant,
+            collection_name=request.collection_name,
+            filters=strict_filters,
+            llm=llm,
+            top_k=request.top_k,
+        )
+    else:
+        strategy_used_name = "lookup"
+        strategy = LookupStrategy(reranker=reranker)
+        context_data: list[dict] = await strategy.execute(
+            query=final_query,
+            search_results=search_results,
+            filters=strict_filters,
+            collection_name=request.collection_name,
+            qdrant=qdrant,
+            top_k=request.top_k,
+        )
+
+    # Map dictionaries back to ScoredChunk objects for downstream LLM & UI steps
+    top_chunks = [
+        ScoredChunk(
+            text=c.get("text", ""),
+            index=c.get("chunk_index", 0),
+            metadata=c.get("metadata", {}),
+            score=float(c.get("score", 1.0))
+        )
+        for c in context_data
+    ]
+    
+    retrieval_ms = int((time.perf_counter() - retrieval_start) * 1000)
+
+    if not top_chunks:
+        raise HTTPException(status_code=404, detail="No chunks met quality threshold.")
+
+    # ── 4. Stage: LLM Answer ─────────────────────────────────────
+    llm_start = time.perf_counter()
+    answer_text, confidence, prompt_info = await llm.answer_with_confidence(top_chunks, final_query)
+    llm_ms = int((time.perf_counter() - llm_start) * 1000)
+
+    # ── 5. Vision Fallback Interceptor (Array Iterator) ──────────
+    low_confidence = confidence == "LOW"
+    escalated = low_confidence
+    
+    if low_confidence and top_chunks:
+        logger.info(f"DEBUG: Low confidence. Initiating Array Vision Fallback...")
+        
+        meta = top_chunks[0].metadata or {}
+        file_name = meta.get("file_name") or getattr(top_chunks[0], "file_name", None)
+        # Grab the array of pages (fallback to single page if not aggregation)
+        page_list = meta.get("page_number_list", [meta.get("page_number") or getattr(top_chunks[0], "page_number", None)])
+        
+        if file_name and page_list:
+            file_path = os.path.join("uploads", file_name)
+            
+            # Iterate through the first 3 pages found in the context window
+            for page_num in page_list[:3]:
+                if not page_num: continue
+                
+                logger.info(f"DEBUG: Vision Attempt -> Page: {page_num}")
+                base64_img = await get_page_image_base64(file_path, page_num)
+                
+                if base64_img:
+                    v_answer, v_conf = await vision_service.execute(final_query, base64_img)
+                    
+                    if v_conf == "HIGH":
+                        logger.info(f"DEBUG: Vision SUCCESS on Page {page_num}.")
+                        answer_text = v_answer
+                        confidence = "HIGH"
+                        escalated = False
+                        strategy_used_name = "VisionFallback"
+                        break
+                    else:
+                        logger.warning(f"DEBUG: Page {page_num} did not contain the answer.")
+                else:
+                    logger.error(f"DEBUG: Image rendering failed for path: {file_path}, page: {page_num}")
+
+    # ── 6. Observability & Escalation ────────────────────────────
+    total_ms = int((time.perf_counter() - request_start) * 1000)
+
+    # Build ContextChunks (Task 4)
+    context_chunks = [
+        ContextChunk(
+            text=c.text,
+            file_name=c.metadata.get("file_name") or c.metadata.get("filename") or "unknown",
+            document_id=c.metadata.get("document_id") or c.metadata.get("doc_id") or "unknown",
+            tenant_id=c.metadata.get("tenant_id") or "unknown",
+            chunk_index=c.index,
+            score=round(float(c.score), 4),
+            rank=idx + 1,
+            section_heading=c.metadata.get("section_heading") or c.metadata.get("heading"),
+            metadata=c.metadata.get("metadata"),
+        )
+        for idx, c in enumerate(top_chunks)
+    ]
+
+    # Task 5: Fire-and-forget JSON audit log
+    await audit_logger.log(
+        query_id=query_id,
+        query_raw=request.query,
+        query_rewritten=query_rewritten,
+        intent=intent,
+        strategy_used=strategy_used_name,
+        confidence=confidence,
+        low_confidence_flag=low_confidence,
+        escalated=escalated,
+        chunks_retrieved=[f"{c.document_id}:{c.chunk_index}" for c in context_chunks],
+        answer=answer_text,
+        latency_ms=total_ms,
+        router_latency_ms=router_ms,
+        retrieval_latency_ms=retrieval_ms,
+        llm_latency_ms=llm_ms,
+        session_id=request.session_id,
+        tenant_id=request.tenant_id,
+        user_role=request.user_role,
+    )
+
+    # Build Prompt Lifecycle Data
+    extracted_entities = getattr(strategy, "extracted_entities", None) if intent == "COMPARISON" else None
+    
+    prompt_lifecycle = {
+        "raw_query": request.query,
+        "rewritten_query": query_rewritten,
+        "strategy_manipulation": {"extracted_entities": extracted_entities} if extracted_entities else None,
+        "system_prompt": prompt_info.get("system_prompt", ""),
+        "final_llm_prompt": prompt_info.get("final_human_prompt", "")
+    } if prompt_info else None
+
+    # ── 6. Build UI Response (Task 1) ────────────────────────────
+    sources = [
+        SourceItem(
+            file_name=c.file_name,
+            document_id=c.document_id,
+            tenant_id=c.tenant_id,
+            chunk_index=c.chunk_index,
+            score=c.score,
+        )
+        for c in context_chunks[:request.top_k]
+    ]
+
+    resp = QueryResponse(
+        answer=answer_text,
+        collection=request.collection_name,
+        matched_chunks=len(top_chunks),
+        filters_applied=strict_filters,
+        sources=sources,
+        used_llm=True,  # Extractive fallback already returns confidence=LOW
+        context=context_chunks,
+        query_id=query_id,
+        query_rewritten=query_rewritten,
+        intent=intent,
+        strategy_used=strategy_used_name,
+        confidence=confidence,
+        low_confidence_flag=low_confidence,
+        escalated=escalated,
+        latency_ms=total_ms,
+        router_latency_ms=router_ms,
+        retrieval_latency_ms=retrieval_ms,
+        llm_latency_ms=llm_ms,
+        prompt_lifecycle=prompt_lifecycle
+    )
+
+    # ── 6. Save Memory Turn (Fire-and-forget) ─────────────────────
+    if request.session_id and request.session_id != "stateless":
+        asyncio.create_task(
+            conversation_store.add_turn(
+                session_id=request.session_id,
+                user_query=request.query, # Store original query in memory
+                ai_answer=answer_text,
+                intent=intent
+            )
+        )
+
+    return resp

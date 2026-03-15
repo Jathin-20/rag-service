@@ -11,6 +11,12 @@ from services.search.hybrid_search import HybridSearcher
 from services.search.reranker import CrossEncoderReranker
 from services.embedding.reranker import CrossEncoderReranker as NewCrossEncoderReranker
 from services.query.expansion import QueryExpander
+from services.routing.router import AgenticQueryRouter
+from services.observability.audit_logger import QueryAuditLogger
+
+from services.memory.conversation_store import ConversationStore
+
+from services.vision.fallback import VisionFallbackService
 
 # ── singleton slots (set during lifespan startup) ───────────────
 _qdrant_manager: QdrantManager | None = None
@@ -21,6 +27,10 @@ _file_store: FileStore | None = None
 _reranker: CrossEncoderReranker | None = None
 _new_reranker: NewCrossEncoderReranker | None = None
 _query_expander: QueryExpander | None = None
+_query_router: AgenticQueryRouter | None = None
+_audit_logger: QueryAuditLogger | None = None
+_conversation_store: ConversationStore | None = None
+_vision_service: VisionFallbackService | None = None
 
 
 # ── getters ─────────────────────────────────────────────────────
@@ -71,6 +81,30 @@ async def get_query_expander() -> QueryExpander:
     if _query_expander is None:
         raise RuntimeError("QueryExpander has not been initialized.")
     return _query_expander
+
+
+async def get_router() -> AgenticQueryRouter:
+    if _query_router is None:
+        raise RuntimeError("AgenticQueryRouter has not been initialized.")
+    return _query_router
+
+
+async def get_audit_logger() -> QueryAuditLogger:
+    if _audit_logger is None:
+        raise RuntimeError("QueryAuditLogger has not been initialized.")
+    return _audit_logger
+
+
+async def get_conversation_store() -> ConversationStore:
+    if _conversation_store is None:
+        raise RuntimeError("ConversationStore has not been initialized.")
+    return _conversation_store
+
+
+async def get_vision_service() -> VisionFallbackService:
+    if _vision_service is None:
+        raise RuntimeError("VisionFallbackService has not been initialized.")
+    return _vision_service
 
 
 async def get_searcher(

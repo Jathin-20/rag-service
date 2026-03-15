@@ -17,6 +17,25 @@ class QdrantManager:
     def __init__(self, host: str = "localhost", port: int = 6333) -> None:
         self._client = QdrantClient(host=host, port=port)
 
+    @staticmethod
+    def _sync_payload_to_metadata(payload: dict) -> dict:
+        """Copies root-level reserved keys into the nested metadata dict for consistency."""
+        meta = payload.get("metadata") or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        else:
+            meta = meta.copy()
+            
+        reserved_keys = [
+            "file_name", "document_id", "page_number", "chunk_index", 
+            "tenant_id", "source", "document_type", "tags", 
+            "section_heading", "heading"
+        ]
+        for key in reserved_keys:
+            if key in payload and payload[key] is not None:
+                meta[key] = payload[key]
+        return meta
+
     # ── collection management ───────────────────────────────────
 
     def create_collection_if_not_exists(
@@ -110,8 +129,66 @@ class QdrantManager:
             )
             
             # Sort by index to maintain reading order
-            payloads = [pt.payload for pt in scroll_result if pt.payload]
+            payloads = []
+            for pt in scroll_result:
+                if not pt.payload: continue
+                p = pt.payload.copy()
+                p["metadata"] = self._sync_payload_to_metadata(p)
+                payloads.append(p)
+                
             payloads.sort(key=lambda x: x.get("chunk_index", 0))
             return payloads
 
         return await asyncio.to_thread(_fetch)
+
+    # ── section scroll (aggregation strategy) ───────────────────
+
+    async def scroll_by_section(
+        self,
+        collection_name: str,
+        document_id: str,
+        section_prefix: str,
+        tenant_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        """Scroll for all chunks whose text contains the given section heading prefix."""
+
+        def _scroll() -> list[dict]:
+            conditions = [
+                models.FieldCondition(
+                    key="document_id",
+                    match=models.MatchValue(value=document_id),
+                ),
+                models.FieldCondition(
+                    key="text",
+                    match=models.MatchText(text=section_prefix),
+                ),
+            ]
+            if tenant_id:
+                conditions.append(
+                    models.FieldCondition(
+                        key="tenant_id",
+                        match=models.MatchValue(value=tenant_id),
+                    )
+                )
+
+            scroll_result, _ = self._client.scroll(
+                collection_name=collection_name,
+                scroll_filter=models.Filter(must=conditions),
+                limit=limit,
+                with_payload=True,
+                with_vectors=False,
+            )
+
+            # Sort by index to maintain reading order
+            payloads = []
+            for pt in scroll_result:
+                if not pt.payload: continue
+                p = pt.payload.copy()
+                p["metadata"] = self._sync_payload_to_metadata(p)
+                payloads.append(p)
+
+            payloads.sort(key=lambda x: x.get("chunk_index", 0))
+            return payloads
+
+        return await asyncio.to_thread(_scroll)
