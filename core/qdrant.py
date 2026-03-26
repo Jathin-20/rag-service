@@ -96,6 +96,57 @@ class QdrantManager:
 
         await asyncio.to_thread(_upsert)
 
+    async def delete_by_document_id(
+        self, collection_name: str, document_id: str
+    ) -> None:
+        """Delete all points for a document before re-ingesting."""
+
+        def _delete() -> None:
+            self._client.delete(
+                collection_name=collection_name,
+                points_selector=models.FilterSelector(
+                    filter=models.Filter(
+                        must=[
+                            models.FieldCondition(
+                                key="document_id",
+                                match=models.MatchValue(value=document_id),
+                            )
+                        ]
+                    )
+                ),
+                wait=True,
+            )
+
+    async def delete_by_filename(
+        self, collection_name: str, file_name: str, tenant_id: str | None = None
+    ) -> None:
+        """Delete all points for a specific filename (and tenant) before re-ingesting."""
+
+        def _delete() -> None:
+            conditions = [
+                models.FieldCondition(
+                    key="file_name",
+                    match=models.MatchValue(value=file_name),
+                )
+            ]
+            if tenant_id:
+                conditions.append(
+                    models.FieldCondition(
+                        key="tenant_id",
+                        match=models.MatchValue(value=tenant_id),
+                    )
+                )
+
+            self._client.delete(
+                collection_name=collection_name,
+                points_selector=models.FilterSelector(
+                    filter=models.Filter(must=conditions)
+                ),
+                wait=True,
+            )
+
+        await asyncio.to_thread(_delete)
+
     # ── context window expansion ────────────────────────────────
     
     async def get_chunk_window(
@@ -147,11 +198,11 @@ class QdrantManager:
         self,
         collection_name: str,
         document_id: str,
-        section_prefix: str,
+        section_heading: str,
         tenant_id: str | None = None,
         limit: int = 200,
     ) -> list[dict]:
-        """Scroll for all chunks whose text contains the given section heading prefix."""
+        """Scroll for all chunks whose section_heading matches the given heading."""
 
         def _scroll() -> list[dict]:
             conditions = [
@@ -160,8 +211,8 @@ class QdrantManager:
                     match=models.MatchValue(value=document_id),
                 ),
                 models.FieldCondition(
-                    key="text",
-                    match=models.MatchText(text=section_prefix),
+                    key="section_heading",
+                    match=models.MatchValue(value=section_heading),
                 ),
             ]
             if tenant_id:
@@ -192,3 +243,22 @@ class QdrantManager:
             return payloads
 
         return await asyncio.to_thread(_scroll)
+    async def get_toc_page(self, collection_name: str, file_name: str) -> int | None:
+        """Find the page number marked as is_toc for a given file."""
+        def _fetch() -> int | None:
+            res, _ = self._client.scroll(
+                collection_name=collection_name,
+                scroll_filter=models.Filter(
+                    must=[
+                        models.FieldCondition(key="file_name", match=models.MatchValue(value=file_name)),
+                        models.FieldCondition(key="is_toc", match=models.MatchValue(value=True)),
+                    ]
+                ),
+                limit=1,
+                with_payload=True,
+            )
+            if res and res[0].payload:
+                return res[0].payload.get("page_number")
+            return None
+
+        return await asyncio.to_thread(_fetch)

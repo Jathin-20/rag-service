@@ -13,7 +13,19 @@ You are a query intent classifier for a benefits and HR document system.
 Classify the query into exactly one of: LOOKUP, AGGREGATION, COMPARISON
 
 LOOKUP = asking for one specific fact, value, definition, or a single person's rule (e.g., "What is the deductible?", "How much does a 50 year old pay?").
-AGGREGATION = asking for a list, a summary, or multiple items. ANY query containing plural nouns (e.g., "options", "coverages", "expenses", "benefits") or words like "all", "list", "what are the" MUST be classified as AGGREGATION.
+AGGREGATION = asking for a list, summary, or complete enumeration of
+multiple items. Route to AGGREGATION when the query:
+- Uses plural nouns asking for all instances ("what are the options",
+  "what benefits are available", "what conditions are covered")
+- Uses list-requesting language ("list all", "what are all the",
+  "give me all", "enumerate")
+- Uses "who are the" or "what are the" followed by a plural noun
+  ("who are the providers", "what are the plans", "what are the steps")
+- Contains words like "all", "every", "each", "complete list", "full list"
+- Asks about availability or inclusion in general ("what is included",
+  "what is offered", "what is available")
+Any query where answering correctly requires retrieving multiple distinct
+items MUST be classified as AGGREGATION.
 COMPARISON = comparing across multiple plans, tiers, or providers.
 
 Query: {query}

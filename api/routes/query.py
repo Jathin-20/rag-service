@@ -32,7 +32,6 @@ from services.routing.strategies.aggregation import AggregationStrategy
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-
 async def get_page_image_base64(file_path: str, page_number: int) -> str | None:
     """Renders a PDF page to a base64 image using PyMuPDF."""
     try:
@@ -53,7 +52,6 @@ async def get_page_image_base64(file_path: str, page_number: int) -> str | None:
     except Exception as e:
         logger.error(f"Error rendering PDF page {page_number} for {file_path}: {e}")
         return None
-
 
 @router.post("/ask", response_model=QueryResponse, status_code=200, tags=["Question Answering"])
 async def ask(
@@ -105,6 +103,8 @@ async def ask(
         for k, v in request.metadata_filters.items():
             strict_filters[f"metadata.{k}"] = v
 
+    # B6: TOC exclusion is now handled by strategies or allowed for comprehensive summaries
+
     if not request.allow_unfiltered_search and not strict_filters:
         raise HTTPException(status_code=400, detail="Metadata filter required.")
 
@@ -120,16 +120,20 @@ async def ask(
         expanded_queries = await expander.expand(final_query)
         fetch_limit = max(request.top_k * 4, 20)
 
-        pool: dict[str, dict] = {}
-        for q in expanded_queries:
+        async def _search_one(q: str) -> list:
             dense, sparse = await embedder.embed_query(q)
-            candidates = await searcher.search(
+            return await searcher.search(
                 query_dense=dense,
                 query_sparse=sparse,
                 collection=request.collection_name,
                 top_k=fetch_limit,
                 filters=strict_filters,
             )
+
+        all_results = await asyncio.gather(*[_search_one(q) for q in expanded_queries])
+
+        pool: dict[str, dict] = {}
+        for candidates in all_results:
             for c in candidates:
                 doc_id = c.metadata.get("document_id") or c.metadata.get("doc_id") or "unknown"
                 key = f"{doc_id}_{c.index}"
@@ -171,6 +175,7 @@ async def ask(
             collection_name=request.collection_name,
             qdrant=qdrant,
             top_k=request.top_k,
+            intent=intent,
         )
     elif intent == "COMPARISON":
         from services.routing.strategies.comparison import ComparisonStrategy
@@ -219,42 +224,150 @@ async def ask(
     answer_text, confidence, prompt_info = await llm.answer_with_confidence(top_chunks, final_query)
     llm_ms = int((time.perf_counter() - llm_start) * 1000)
 
-    # ── 5. Vision Fallback Interceptor (Array Iterator) ──────────
+    # ── 5. Vision Fallback Interceptor (Array Iterator) ──
+
+    # Trigger vision if confidence is LOW OR if the answer is a "not enough information" boilerplate
+
     low_confidence = confidence == "LOW"
-    escalated = low_confidence
+
+    not_enough_info = any(phrase in answer_text.lower() for phrase in [
+        "not contain enough information", 
+        "do not contain information",
+        "i don't know",
+        "i do not know",
+        "information is not available",
+        "refer to page",
+        "see page",
+        "located on page",
+        "details on page",
+        "refer to the table on page"
+    ])
     
-    if low_confidence and top_chunks:
-        logger.info(f"DEBUG: Low confidence. Initiating Array Vision Fallback...")
+    import re
+    def extract_vlm_page(response_text: str) -> int | None:
+        match = re.search(r"PAGE\s+(\d+)", response_text, re.IGNORECASE)
+        return int(match.group(1)) if match else None
+
+    # ── 5. VLM Vision Fallback (Recursive Discovery) ────────────
+    escalated = low_confidence or not_enough_info
+
+    if (low_confidence or not_enough_info) and top_chunks:
+        trigger_reason = "Low Confidence Score" if low_confidence else "Refusal Boilerplate Detected"
+        vlm_log_lines = [
+            "="*70,
+            " ⛑️ [VISION FALLBACK INITIATED]",
+            f" - Reason........: {trigger_reason}",
+            f" - Query ID......: {query_id}",
+            f" - Question......: {final_query}",
+            f" - Text Output...: {answer_text}",
+            "="*70
+        ]
         
-        meta = top_chunks[0].metadata or {}
-        file_name = meta.get("file_name") or getattr(top_chunks[0], "file_name", None)
-        # Grab the array of pages (fallback to single page if not aggregation)
-        page_list = meta.get("page_number_list", [meta.get("page_number") or getattr(top_chunks[0], "page_number", None)])
+        # Group top chunks by file_name to handle multi-doc
+        file_map: dict[str, list[int]] = {}
+        for chunk in top_chunks:
+            fn = chunk.metadata.get("file_name") or getattr(chunk, "file_name", None)
+            if not fn: continue
+            if fn not in file_map: file_map[fn] = []
+            pg = chunk.metadata.get("page_number") or getattr(chunk, "page_number", None)
+            if pg and pg not in file_map[fn] and pg > 0:
+                file_map[fn].append(pg)
+
+        vlm_success = False
         
-        if file_name and page_list:
-            file_path = os.path.join("uploads", file_name)
+        for file_name, suggested_pages in file_map.items():
+            if vlm_success: break
             
-            # Iterate through the first 3 pages found in the context window
-            for page_num in page_list[:3]:
-                if not page_num: continue
+            file_path = os.path.join("uploads", file_name)
+            msg = f" 🔍 [Discovery Mode] Scanning file: {file_name}"
+            logger.info(msg); vlm_log_lines.append(msg)
+
+            # Triple-Tier Navigation Loop
+            # Tier 1: Suggested pages from RAG
+            # Tier 2: Metadata TOC (is_toc: true)
+            # Tier 3: Recursive REDIR follows
+            pages_to_check = suggested_pages[:3]
+            scanned_pages = set()
+            toc_added = False
+            jump_count = 0
+            
+            while pages_to_check and jump_count < 8:
+                page_num = pages_to_check.pop(0)
+                if page_num in scanned_pages: continue
+                scanned_pages.add(page_num)
+                jump_count += 1
                 
-                logger.info(f"DEBUG: Vision Attempt -> Page: {page_num}")
+                msg = f" 📸 [Vision Scanner] Analyzing Page {page_num} of {file_name}..."
+                logger.info(msg); vlm_log_lines.append(msg)
+                
                 base64_img = await get_page_image_base64(file_path, page_num)
+                if not base64_img:
+                    msg = f" ⚠️ [Vision ERROR] Image rendering failed for Page {page_num}"; logger.error(msg); vlm_log_lines.append(msg)
+                    continue
+
+                v_answer, v_conf = await vision_service.execute(final_query, base64_img)
                 
-                if base64_img:
-                    v_answer, v_conf = await vision_service.execute(final_query, base64_img)
+                if v_conf == "HIGH":
+                    msg = f" ✅ [Vision SUCCESS] Answer found on Page {page_num}."
+                    logger.info(msg); vlm_log_lines.append(msg)
+                    ans_msg = f" - New Answer: {v_answer}"
+                    logger.info(ans_msg); vlm_log_lines.append(ans_msg)
+                    vlm_log_lines.append("="*70)
                     
-                    if v_conf == "HIGH":
-                        logger.info(f"DEBUG: Vision SUCCESS on Page {page_num}.")
-                        answer_text = v_answer
-                        confidence = "HIGH"
-                        escalated = False
-                        strategy_used_name = "VisionFallback"
-                        break
+                    answer_text = v_answer
+                    confidence = "HIGH"
+                    escalated = False
+                    strategy_used_name = "VisionFallback"
+                    vlm_success = True
+                    break
+                
+                elif v_conf == "REDIR":
+                    target_page = extract_vlm_page(v_answer)
+                    if target_page and target_page not in scanned_pages:
+                        msg = f" 🔄 [Vision REDIRECTION] VLM found reference pointing to Page {target_page}. Jumping..."
+                        logger.info(msg); vlm_log_lines.append(msg)
+                        pages_to_check.insert(0, target_page) # Priority jump
                     else:
-                        logger.warning(f"DEBUG: Page {page_num} did not contain the answer.")
+                        msg = f" ❌ [Vision DEAD END] VLM pointed to Page {target_page} but it was already scanned or invalid."
+                        logger.info(msg); vlm_log_lines.append(msg)
+                
                 else:
-                    logger.error(f"DEBUG: Image rendering failed for path: {file_path}, page: {page_num}")
+                    msg = f" ❌ [Vision FAILED] Page {page_num} did not contain the answer."
+                    logger.info(msg); vlm_log_lines.append(msg)
+
+                # Tier 2: If Tier 1 exhausted, check the TOC using metadata
+                if not pages_to_check and not vlm_success and not toc_added:
+                    msg = f" 🗺️ [TOC Fallback] RAG-suggested pages exhausted. Searching for Document TOC..."; logger.info(msg); vlm_log_lines.append(msg)
+                    toc_page = await qdrant.get_toc_page(request.collection_name, file_name)
+                    if toc_page and toc_page not in scanned_pages:
+                        msg = f" 🧭 [TOC Found] Jumping to Page {toc_page} to find navigation links."; logger.info(msg); vlm_log_lines.append(msg)
+                        pages_to_check.append(toc_page)
+                    else:
+                        # Final resort: fallback to Page 2 if no tag exists
+                        msg = f" ⚠️ [TOC Missing] No 'is_toc' tag found. Attempting hardcoded Page 2 sweep..."; logger.info(msg); vlm_log_lines.append(msg)
+                        if 2 not in scanned_pages: pages_to_check.append(2)
+                    toc_added = True
+
+            if not vlm_success:
+                msg = f" 🛑 [Vision TERMINATED] All navigation paths in {file_name} failed."; logger.info(msg); vlm_log_lines.append(msg)
+                vlm_log_lines.append("="*70)
+
+        # Save to isolated file
+        try:
+            # Segregate "Ultimate Failures" (missed both targeted scan and TOC fallback)
+            is_ultimate_failure = not vlm_success and any(
+                "[TOC Fallback]" in line or "[TOC Found]" in line or "[TOC Missing]" in line 
+                for line in vlm_log_lines
+            )
+            
+            log_subdir = os.path.join("logs", "vlm", "failures") if is_ultimate_failure else os.path.join("logs", "vlm")
+            os.makedirs(log_subdir, exist_ok=True)
+            
+            vlm_log_path = os.path.join(log_subdir, f"vlm_{query_id}.log")
+            with open(vlm_log_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(vlm_log_lines))
+        except Exception as e:
+            logger.error(f"Failed to save VLM log to file: {e}")
 
     # ── 6. Observability & Escalation ────────────────────────────
     total_ms = int((time.perf_counter() - request_start) * 1000)

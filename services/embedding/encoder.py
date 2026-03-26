@@ -81,11 +81,17 @@ class EmbeddingEncoder:
 
     @staticmethod
     def _text_to_sparse(text: str) -> dict:
-        """Produce a simple term-frequency sparse vector compatible with Qdrant."""
+        """
+        Produce a sparse vector with stable vocabulary indices.
+        Uses hash-based token indexing so vectors are comparable
+        across documents (unlike sequential indices which are not).
+        """
         tokens = text.lower().split()
-        freq: dict[str, int] = {}
-        for t in tokens:
-            freq[t] = freq.get(t, 0) + 1
-        indices = list(range(len(freq)))
-        values = list(freq.values())
-        return {"indices": indices, "values": [float(v) for v in values]}
+        freq: dict[int, float] = {}
+        for token in tokens:
+            idx = abs(hash(token)) % 30000
+            freq[idx] = freq.get(idx, 0) + 1.0
+        return {
+            "indices": list(freq.keys()),
+            "values": list(freq.values()),
+        }

@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from services.chunking.base import Chunk
+
 
 @dataclass
 class ExtractionResult:
@@ -12,6 +14,17 @@ class ExtractionResult:
     content: str
     page_count: int
     has_tables: bool
+    metadata: dict = field(default_factory=dict)
+
+
+@dataclass
+class StructuredExtractionResult:
+    """Structured output from ADI extraction — includes pre-built chunks."""
+
+    content: str  # raw result.content, kept for debug/fallback
+    page_count: int
+    has_tables: bool
+    chunks: list[Chunk]
     metadata: dict = field(default_factory=dict)
 
 

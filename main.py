@@ -3,6 +3,7 @@ Esther RAG Service – application factory and lifespan.
 """
 
 import logging
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -99,6 +100,11 @@ def create_app() -> FastAPI:
     application.include_router(ingest.router)
     application.include_router(query.router)
     application.include_router(collections.router)
+
+    @application.get("/health")
+    async def health_check():
+        return {"status": "healthy", "version": "B5.3.1"}
+
     return application
 
 

@@ -32,7 +32,11 @@ dependencies = [
     "beautifulsoup4",
     "markdown",
     "redis",
-    "pymupdf"
+    "pymupdf",
+    "ragas<0.2",
+    "datasets>=2.18.0",
+    "langchain-openai>=0.1.6",
+    "langchain>=0.1.16"
 ]
 
 [project.optional-dependencies]

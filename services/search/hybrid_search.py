@@ -28,24 +28,34 @@ class HybridSearcher:
             # Build optional filter
             qdrant_filter = None
             if filters:
-                conditions = []
+                must_conditions = []
+                must_not_conditions = []
                 for k, v in filters.items():
-                    if isinstance(v, list):
-                        # For lists (like tags), match if any of the values exist
-                        conditions.append(
+                    if isinstance(v, dict) and "$ne" in v:
+                        must_not_conditions.append(
+                            models.FieldCondition(
+                                key=k,
+                                match=models.MatchValue(value=v["$ne"]),
+                            )
+                        )
+                    elif isinstance(v, list):
+                        must_conditions.append(
                             models.FieldCondition(
                                 key=k,
                                 match=models.MatchAny(any=v),
                             )
                         )
                     else:
-                        conditions.append(
+                        must_conditions.append(
                             models.FieldCondition(
                                 key=k,
                                 match=models.MatchValue(value=v),
                             )
                         )
-                qdrant_filter = models.Filter(must=conditions)
+                qdrant_filter = models.Filter(
+                    must=must_conditions or None,
+                    must_not=must_not_conditions or None,
+                )
 
             results = self._qdrant._client.query_points(
                 collection_name=collection,

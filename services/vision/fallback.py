@@ -13,7 +13,11 @@ class VisionFallbackService:
             "You are a vision-based document assistant. The user is asking a question about a document page. "
             "Read the provided image carefully.\n"
             "- If the image CONTAINS the answer (even in charts or infographics), provide a concise answer and end with [CONFIDENCE: HIGH].\n"
-            "- If the image DOES NOT contain the answer, you must reply exactly 'The provided document does not contain enough information.' and end with [CONFIDENCE: LOW]."
+            "- If the image ONLY contains a Table of Contents entry, an Index entry, or a direct reference pointing to another page for this specific topic "
+            "(e.g., 'Legal Notices .... 6'), you must reply exactly 'REDIRECTION: PAGE X' (where X is the target page number) "
+            "and end with [CONFIDENCE: REDIR].\n"
+            "- Otherwise, if the image does not contain the answer or a clear redirection, reply exactly 'The provided document does not contain enough information.' "
+            "and end with [CONFIDENCE: LOW]."
         )
         try:
             messages = [
@@ -25,13 +29,13 @@ class VisionFallbackService:
             ]
             response = await self.llm._model.ainvoke(messages)
             raw_text = response.content
-            confidence = "LOW"
+            
             if "[CONFIDENCE: HIGH]" in raw_text:
-                confidence = "HIGH"
-                raw_text = raw_text.replace("[CONFIDENCE: HIGH]", "").strip()
-            elif "[CONFIDENCE: LOW]" in raw_text:
-                raw_text = raw_text.replace("[CONFIDENCE: LOW]", "").strip()
-            return raw_text, confidence
+                return raw_text.replace("[CONFIDENCE: HIGH]", "").strip(), "HIGH"
+            if "[CONFIDENCE: REDIR]" in raw_text:
+                return raw_text.replace("[CONFIDENCE: REDIR]", "").strip(), "REDIR"
+            
+            return raw_text.replace("[CONFIDENCE: LOW]", "").strip(), "LOW"
         except Exception as e:
             logger.error(f"Vision fallback failed: {e}")
             return "Failed to process image.", "LOW"
