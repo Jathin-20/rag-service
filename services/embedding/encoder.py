@@ -50,7 +50,7 @@ class EmbeddingEncoder:
                 batch = texts[start : start + self._batch_size]
 
                 # Dense
-                d = self._dense_model.encode(batch).tolist()
+                d = self._dense_model.encode(batch, show_progress_bar=False).tolist()
                 dense_vecs.extend(d)
 
                 # Sparse – simple term-frequency dict per text
@@ -58,7 +58,7 @@ class EmbeddingEncoder:
                     sparse_vecs.append(self._text_to_sparse(text))
 
                 # Late-interaction
-                l = self._late_model.encode(batch).tolist()
+                l = self._late_model.encode(batch, show_progress_bar=False).tolist()
                 late_vecs.extend(l)
 
             return dense_vecs, sparse_vecs, late_vecs
@@ -71,7 +71,7 @@ class EmbeddingEncoder:
         """Return (dense_vector, sparse_vector) for a single query."""
 
         def _encode() -> tuple[list, dict]:
-            dense = self._dense_model.encode([text])[0].tolist()
+            dense = self._dense_model.encode([text], show_progress_bar=False)[0].tolist()
             sparse = self._text_to_sparse(text)
             return dense, sparse
 

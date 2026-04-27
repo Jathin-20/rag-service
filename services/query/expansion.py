@@ -20,8 +20,10 @@ class QueryExpander:
         
         def _sync_expand() -> list[str]:
             sys_prompt = (
-                "You are a helpful assistant. Generate exactly 2 short synonym phrases "
-                "to improve database retrieval for the given insurance query. "
+                "You are a strict synonyms generator. Generate exactly 2 short synonym phrases "
+                "to improve retrieval for the given insurance query. "
+                "CRITICAL: DO NOT add new topics, domains, or categories. "
+                "Only provide lexical synonyms or close variations of the input words. "
                 "Return ONLY a comma-separated list."
             )
             messages = [

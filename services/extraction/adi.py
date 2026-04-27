@@ -73,6 +73,43 @@ def _strip_heading_noise(content: str) -> str:
     return re.sub(r'^[A-Z]\s+', '', content).strip()
 
 
+def _extract_bbox(bounding_regions, pages: list) -> dict | None:
+    """Extract a normalized 0-1 bounding box from ADI bounding_regions.
+
+    Returns {"x0", "y0", "x1", "y1"} where values are ratios of page
+    width/height.  Origin is top-left, matching CSS coordinates.
+    """
+    if not bounding_regions:
+        return None
+    region = bounding_regions[0]
+    polygon = getattr(region, 'polygon', None)
+    page_num = getattr(region, 'page_number', None)
+    if not polygon or page_num is None:
+        return None
+    page = pages[page_num - 1] if page_num <= len(pages) else None
+    if not page:
+        return None
+    pw = getattr(page, 'width', None)
+    ph = getattr(page, 'height', None)
+    if not pw or not ph:
+        return None
+    try:
+        if hasattr(polygon[0], 'x'):
+            pts = [(p.x / pw, p.y / ph) for p in polygon]
+        else:
+            pts = [(polygon[j] / pw, polygon[j + 1] / ph) for j in range(0, len(polygon), 2)]
+    except (IndexError, TypeError, ZeroDivisionError):
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return {
+        "x0": round(min(xs), 5),
+        "y0": round(min(ys), 5),
+        "x1": round(max(xs), 5),
+        "y1": round(max(ys), 5),
+    }
+
+
 def is_toc_table(table) -> bool:
     col1_values = [
         cell.content
@@ -576,6 +613,9 @@ class ADIExtractor:
                         "page_number": page_num,
                         "is_toc": False,
                         "is_table": False,
+                        "bounding_box": _extract_bbox(
+                            getattr(para, 'bounding_regions', None), pages
+                        ),
                     }
                 )
 
@@ -615,6 +655,9 @@ class ADIExtractor:
                             "page_number": tc.metadata["page_number"],
                             "is_toc": tc.metadata["is_toc"],
                             "is_table": True,
+                            "bounding_box": _extract_bbox(
+                                getattr(table, 'bounding_regions', None), pages
+                            ),
                         }
                     )
 
@@ -628,6 +671,7 @@ class ADIExtractor:
                     "page_number": el.get("page_number", 1),
                     "is_toc": el.get("is_toc", False),
                     "is_table": el.get("is_table", False),
+                    "bounding_box": el.get("bounding_box"),
                 }
 
                 chunks.append(

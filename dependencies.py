@@ -1,6 +1,7 @@
 """Dependency injection – singleton providers for FastAPI Depends()."""
 
 from fastapi import Depends
+import fastapi.params
 
 from core.qdrant import QdrantManager
 from core.llm import LLMClient
@@ -12,6 +13,8 @@ from services.search.reranker import CrossEncoderReranker
 from services.embedding.reranker import CrossEncoderReranker as NewCrossEncoderReranker
 from services.query.expansion import QueryExpander
 from services.routing.router import AgenticQueryRouter
+from services.routing.ambiguity import AmbiguityDetector
+from services.observability.audit_logger import QueryAuditLogger
 from services.observability.audit_logger import QueryAuditLogger
 
 from services.memory.conversation_store import ConversationStore
@@ -28,6 +31,7 @@ _reranker: CrossEncoderReranker | None = None
 _new_reranker: NewCrossEncoderReranker | None = None
 _query_expander: QueryExpander | None = None
 _query_router: AgenticQueryRouter | None = None
+_ambiguity_detector: AmbiguityDetector | None = None
 _audit_logger: QueryAuditLogger | None = None
 _conversation_store: ConversationStore | None = None
 _vision_service: VisionFallbackService | None = None
@@ -89,6 +93,14 @@ async def get_router() -> AgenticQueryRouter:
     return _query_router
 
 
+async def get_ambiguity_detector(
+    llm: LLMClient = Depends(get_llm)
+) -> AmbiguityDetector:
+    if isinstance(llm, fastapi.params.Depends):
+        llm = await get_llm()
+    return AmbiguityDetector(llm=llm)
+
+
 async def get_audit_logger() -> QueryAuditLogger:
     if _audit_logger is None:
         raise RuntimeError("QueryAuditLogger has not been initialized.")
@@ -110,4 +122,6 @@ async def get_vision_service() -> VisionFallbackService:
 async def get_searcher(
     qdrant: QdrantManager = Depends(get_qdrant),
 ) -> HybridSearcher:
+    if isinstance(qdrant, fastapi.params.Depends):
+        qdrant = await get_qdrant()
     return HybridSearcher(qdrant)

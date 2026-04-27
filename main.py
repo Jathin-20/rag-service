@@ -4,14 +4,22 @@ Esther RAG Service – application factory and lifespan.
 
 import logging
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+# Silence verbose HTTP request logs from Qdrant/OpenAI clients
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from config import get_settings
+from core.telemetry import setup_telemetry
+
+# Initialize telemetry before any LangChain/LangGraph imports
+setup_telemetry()
+
 import dependencies
-from api.routes import ingest, query, collections
+from api.routes import ingest, query, collections, documents
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +108,7 @@ def create_app() -> FastAPI:
     application.include_router(ingest.router)
     application.include_router(query.router)
     application.include_router(collections.router)
+    application.include_router(documents.router)
 
     @application.get("/health")
     async def health_check():

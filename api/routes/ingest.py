@@ -72,6 +72,27 @@ async def upload_azure_chunked(
         uploaded_at = datetime.now(timezone.utc).isoformat()
         file_size_bytes = file_path.stat().st_size
 
+        # ── 1b. Store original PDF for source attribution endpoint ───
+        original_filename = file.filename or "upload.pdf"
+        storage_dir = Path("./storage/documents") / (tenant_id_clean or "default") / document_id_clean
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        storage_dest = storage_dir / original_filename
+        try:
+            import shutil
+            shutil.copy2(str(file_path), str(storage_dest))
+            meta_json = {
+                "file_name": original_filename,
+                "document_id": document_id_clean,
+                "tenant_id": tenant_id_clean,
+                "stored_at": uploaded_at,
+            }
+            (storage_dir / "meta.json").write_text(
+                json.dumps(meta_json, indent=2), encoding="utf-8"
+            )
+            logger.info("Stored original PDF at %s", storage_dest)
+        except Exception as store_exc:
+            logger.warning("Failed to store original PDF for source attribution: %s", store_exc)
+
         ext_result = await adi_extractor.extract(file_path, document_type=document_type_clean)
 
         # ── 2. Chunking ─────────────────────────────────────────────
@@ -145,6 +166,7 @@ async def upload_azure_chunked(
                     "tenant_id": tenant_id_clean,
                     "document_id": document_id_clean,
                     "document_type": document_type_clean,
+                    "bounding_box": chunks[i].metadata.get("bounding_box"),
                     "source": source_clean,
                     "tags": tags_clean,
                     "uploaded_at": uploaded_at,

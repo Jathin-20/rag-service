@@ -1,0 +1,37 @@
+version: '3.9'
+
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: esther-qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  redis:
+    image: redis:alpine
+    container_name: esther-redis
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    container_name: esther-phoenix
+    ports:
+      - "6006:6006"   # Phoenix UI
+      - "4317:4317"   # OTLP gRPC receiver
+      - "4318:4318"   # OTLP HTTP receiver
+    environment:
+      - PHOENIX_WORKING_DIR=/phoenix_data
+      - PHOENIX_TELEMETRY_ENABLED=false
+    volumes:
+      - phoenix_data:/phoenix_data
+    restart: unless-stopped
+
+volumes:
+  qdrant_data:
+  phoenix_data:

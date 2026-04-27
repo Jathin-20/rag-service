@@ -14,3 +14,8 @@ class CollectionListResponse(BaseModel):
     """Wrapped list of collections with total count."""
     collections: list[CollectionInfo]
     total: int
+
+
+class CollectionFilesResponse(BaseModel):
+    """List of unique filenames in a collection."""
+    files: list[str]

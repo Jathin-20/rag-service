@@ -1,6 +1,7 @@
 """Hybrid searcher – RRF fusion over dense and sparse vectors in Qdrant."""
 
 import asyncio
+from opentelemetry import context
 
 from qdrant_client.http import models
 
@@ -96,5 +97,33 @@ class HybridSearcher:
                 )
             return scored
 
+        # Capture current OTEL context and propagate to the search thread
+        current_context = context.get_current()
+        
+        def _wrapped_sync_search() -> list[ScoredChunk]:
+            # Attach context to the new thread
+            token = context.attach(current_context)
+            try:
+                from opentelemetry import trace
+                from openinference.semconv.trace import SpanAttributes, OpenInferenceSpanKindValues
+                tracer = trace.get_tracer("esther-rag")
+                
+                with tracer.start_as_current_span("retriever.search") as span:
+                    span.set_attribute(SpanAttributes.OPENINFERENCE_SPAN_KIND, OpenInferenceSpanKindValues.RETRIEVER.value)
+                    span.set_attribute(SpanAttributes.INPUT_VALUE, "hybrid search query")
+                    
+                    results = _sync_search()
+                    
+                    # Semantic attributes for retrieval
+                    for i, res in enumerate(results[:10]): # Log top 10 for trace brevity
+                        prefix = f"{SpanAttributes.RETRIEVAL_DOCUMENTS}.{i}."
+                        span.set_attribute(f"{prefix}document.id", res.metadata.get("document_id", "unknown"))
+                        span.set_attribute(f"{prefix}document.score", res.score)
+                        span.set_attribute(f"{prefix}document.content", res.text[:200] + "...")
+                    
+                    span.set_attribute(SpanAttributes.OUTPUT_VALUE, f"Found {len(results)} chunks")
+                    return results
+            finally:
+                context.detach(token)
 
-        return await asyncio.to_thread(_sync_search)
+        return await asyncio.to_thread(_wrapped_sync_search)

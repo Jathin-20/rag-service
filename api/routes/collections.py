@@ -1,10 +1,11 @@
 """Route – GET/DELETE /collections."""
 
+import re
 from fastapi import APIRouter, Depends, HTTPException
 
 from dependencies import get_qdrant
 from core.qdrant import QdrantManager
-from api.models.collections import CollectionListResponse, CollectionInfo
+from api.models.collections import CollectionListResponse, CollectionInfo, CollectionFilesResponse
 
 router = APIRouter()
 
@@ -64,3 +65,43 @@ async def delete_collection(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"status": "deleted", "collection": name}
+
+
+@router.get("/collections/{name}/files", tags=["Collections"], response_model=CollectionFilesResponse, status_code=200)
+async def list_collection_files(
+    name: str,
+    qdrant: QdrantManager = Depends(get_qdrant),
+) -> CollectionFilesResponse:
+    """
+    Returns a sorted list of unique filenames in a collection, 
+    with unique ID prefixes trimmed.
+    """
+    try:
+        filenames = set()
+        offset = None
+        # Regex to match the 8-char hex prefix + underscore (e.g., 1234abcd_)
+        prefix_pattern = re.compile(r"^[0-9a-fA-F]{8}_")
+
+        while True:
+            scroll_result, next_offset = qdrant._client.scroll(
+                collection_name=name,
+                scroll_filter=None,
+                limit=1000,
+                with_payload=["file_name"],
+                with_vectors=False,
+                offset=offset,
+            )
+            for pt in scroll_result:
+                if pt.payload and "file_name" in pt.payload:
+                    fname = pt.payload["file_name"]
+                    # Trim the ID prefix if it matches the pattern
+                    clean_name = prefix_pattern.sub("", fname)
+                    filenames.add(clean_name)
+
+            offset = next_offset
+            if offset is None:
+                break
+
+        return CollectionFilesResponse(files=sorted(list(filenames)))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))

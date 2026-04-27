@@ -29,7 +29,7 @@ class QdrantManager:
         reserved_keys = [
             "file_name", "document_id", "page_number", "chunk_index", 
             "tenant_id", "source", "document_type", "tags", 
-            "section_heading", "heading"
+            "section_heading", "heading", "bounding_box"
         ]
         for key in reserved_keys:
             if key in payload and payload[key] is not None:
@@ -242,7 +242,8 @@ class QdrantManager:
             payloads.sort(key=lambda x: x.get("chunk_index", 0))
             return payloads
 
-        return await asyncio.to_thread(_scroll)
+        await asyncio.to_thread(_scroll)
+
     async def get_toc_page(self, collection_name: str, file_name: str) -> int | None:
         """Find the page number marked as is_toc for a given file."""
         def _fetch() -> int | None:

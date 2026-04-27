@@ -23,6 +23,16 @@ Requires-Dist: python-multipart
 Requires-Dist: aiofiles
 Requires-Dist: beautifulsoup4
 Requires-Dist: markdown
+Requires-Dist: redis
+Requires-Dist: pymupdf
+Requires-Dist: ragas<0.2
+Requires-Dist: datasets>=2.18.0
+Requires-Dist: langchain-openai>=0.1.6
+Requires-Dist: langchain>=0.1.16
+Requires-Dist: langgraph>=0.2.0
+Requires-Dist: arize-phoenix-otel>=0.6.0
+Requires-Dist: openinference-instrumentation-langchain>=0.1.0
+Requires-Dist: opentelemetry-sdk>=1.24.0
 Provides-Extra: dev
 Requires-Dist: pytest; extra == "dev"
 Requires-Dist: httpx; extra == "dev"
