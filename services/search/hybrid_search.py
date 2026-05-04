@@ -26,6 +26,9 @@ class HybridSearcher:
         """Search with dense + sparse prefetch, fused via RRF."""
 
         def _sync_search() -> list[ScoredChunk]:
+            # M-1 fix: oversample prefetch to give RRF a deeper fusion pool
+            prefetch_limit = top_k * 3
+
             # Build optional filter
             qdrant_filter = None
             if filters:
@@ -64,7 +67,7 @@ class HybridSearcher:
                     models.Prefetch(
                         query=query_dense,
                         using=QdrantManager.DENSE_VECTOR_NAME,
-                        limit=top_k,
+                        limit=prefetch_limit,
                         filter=qdrant_filter,
                     ),
                     models.Prefetch(
@@ -73,7 +76,7 @@ class HybridSearcher:
                             values=query_sparse["values"],
                         ),
                         using=QdrantManager.SPARSE_VECTOR_NAME,
-                        limit=top_k,
+                        limit=prefetch_limit,
                         filter=qdrant_filter,
                     ),
                 ],

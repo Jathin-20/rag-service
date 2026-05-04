@@ -52,7 +52,6 @@ async def lifespan(app: FastAPI):
     dependencies._embedding_encoder = EmbeddingEncoder(
         dense_model_name=settings.dense_model_name,
         sparse_model_name=settings.sparse_model_name,
-        late_model_name=settings.late_model_name,
         batch_size=settings.embedding_batch_size,
     )
     dependencies._adi_extractor = ADIExtractor(

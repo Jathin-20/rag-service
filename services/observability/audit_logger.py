@@ -37,8 +37,12 @@ class QueryAuditLogger:
         session_id: str | None = None,
         tenant_id: str | None = None,
         user_role: str | None = None,
+        # L-1: expanded fields for RAGAS regression detection
+        top_chunks: list[dict] | None = None,
+        source_locations: list[dict] | None = None,
+        vision_outcome: str | None = None,
     ) -> None:
-        """Fire-and-forget JSONL log with sub-stage latencies."""
+        """Fire-and-forget JSONL log with sub-stage latencies and retrieval details."""
 
         log_entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -59,6 +63,10 @@ class QueryAuditLogger:
             "router_latency_ms": router_latency_ms,
             "retrieval_latency_ms": retrieval_latency_ms,
             "llm_latency_ms": llm_latency_ms,
+            # L-1: retrieval details for offline RAGAS analysis
+            "top_chunks": top_chunks,
+            "source_locations": source_locations,
+            "vision_outcome": vision_outcome,
         }
 
         # Run file I/O in a thread to prevent blocking the event loop

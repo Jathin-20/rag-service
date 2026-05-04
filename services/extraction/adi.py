@@ -503,31 +503,22 @@ def build_section_map(
     return section_map, page_map
 
 
-# Replaces generic Transamerica marketing subheadings with the plan name.
-# These headings are correct per the ADI sections[] tree but useless as
-# embedding context — they pull chunks toward generic terms instead of
-# toward Transamerica/life insurance queries.
-# Confirmed from ADI JSON analysis: sections 71-73 and 76 (pages 20-21)
-# resolve to these headings for all Transamerica Life Insurance content.
-# Only applied when document_type == "benefits_guide".
-_HEADING_OVERRIDE_MAP: dict[str, str] = {
-    'HELP GIVE THEM FREEDOM FROM WORRY': 'TRANSAMERICA LIFE INSURANCE',
-    'HIGHLIGHTS':                         'TRANSAMERICA LIFE INSURANCE',
-    'PROTECTION YOU CAN TRUST':           'TRANSAMERICA LIFE INSURANCE',
-}
-# "Questions?" is intentionally excluded:
-# - Page 21 Transamerica footnotes are noise filtered by the 50-char filter
-# - Page 22 Questions? was fixed by B5 sections[] → now correctly resolves
-#   to "BOSTON MUTUAL ACCIDENT INSURANCE" via section 77. Do not override it.
-
+# M-3 fix: heading overrides moved to config.py (customer-agnostic extractor).
+# The config stores per-document_type override maps and page ranges.
 
 def _apply_heading_override(heading: str, document_type: str, page_number: int = 0) -> str:
-    if document_type != 'benefits_guide':
+    from config import get_settings
+    settings = get_settings()
+
+    override_map = settings.heading_override_map.get(document_type or "", {})
+    if not override_map:
         return heading
-    # Only override headings on Transamerica pages (20-21)
-    if page_number not in {20, 21}:
+
+    override_pages = settings.heading_override_pages.get(document_type or "", [])
+    if override_pages and page_number not in override_pages:
         return heading
-    return _HEADING_OVERRIDE_MAP.get(heading, heading)
+
+    return override_map.get(heading, heading)
 
 
 # ── ADIExtractor class ───────────────────────────────────────────────────

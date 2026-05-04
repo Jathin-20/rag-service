@@ -14,7 +14,6 @@ class EmbeddingEncoder:
         self,
         dense_model_name: str = "all-MiniLM-L6-v2",
         sparse_model_name: str = "bm25",
-        late_model_name: str = "colbertv2.0",
         batch_size: int = 32,
     ) -> None:
         from sentence_transformers import SentenceTransformer
@@ -27,24 +26,25 @@ class EmbeddingEncoder:
         # since actual BM25 is handled by Qdrant sparse vectors).
         self._sparse_model_name = sparse_model_name
 
-        # Late-interaction: ColBERT requires specialised libraries (e.g.
-        # RAGatouille / PyLate) that are not sentence-transformers compatible.
-        # Reuse the dense model so vector dimensions stay consistent with the
-        # Qdrant collection config; swap in a real ColBERT encoder later.
-        self._late_model_name = late_model_name
-        self._late_model = self._dense_model
+        # Canary check for stable sparse hashing
+        expected_canary_idx = 24607
+        canary_sparse = self._text_to_sparse("canary")
+        if not canary_sparse.get("indices") or canary_sparse["indices"][0] != expected_canary_idx:
+            raise RuntimeError(
+                f"Sparse hashing is not stable! Expected index {expected_canary_idx}, "
+                f"got {canary_sparse.get('indices')}"
+            )
 
     # ── document embedding ──────────────────────────────────────
 
     async def embed_documents(
         self, texts: list[str]
-    ) -> tuple[list[Any], list[Any], list[Any]]:
-        """Return (dense_vectors, sparse_vectors, late_vectors) for a batch of texts."""
+    ) -> tuple[list[Any], list[Any]]:
+        """Return (dense_vectors, sparse_vectors) for a batch of texts."""
 
-        def _encode() -> tuple[list, list, list]:
+        def _encode() -> tuple[list, list]:
             dense_vecs: list = []
             sparse_vecs: list = []
-            late_vecs: list = []
 
             for start in range(0, len(texts), self._batch_size):
                 batch = texts[start : start + self._batch_size]
@@ -57,11 +57,7 @@ class EmbeddingEncoder:
                 for text in batch:
                     sparse_vecs.append(self._text_to_sparse(text))
 
-                # Late-interaction
-                l = self._late_model.encode(batch, show_progress_bar=False).tolist()
-                late_vecs.extend(l)
-
-            return dense_vecs, sparse_vecs, late_vecs
+            return dense_vecs, sparse_vecs
 
         return await asyncio.to_thread(_encode)
 
@@ -86,10 +82,11 @@ class EmbeddingEncoder:
         Uses hash-based token indexing so vectors are comparable
         across documents (unlike sequential indices which are not).
         """
+        import hashlib
         tokens = text.lower().split()
         freq: dict[int, float] = {}
         for token in tokens:
-            idx = abs(hash(token)) % 30000
+            idx = int(hashlib.blake2b(token.encode('utf-8'), digest_size=4).hexdigest(), 16) % 30000
             freq[idx] = freq.get(idx, 0) + 1.0
         return {
             "indices": list(freq.keys()),

@@ -2,41 +2,54 @@
 
 import time
 import logging
-from typing import Any
+import uuid
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from api.models.query import QueryRequest, QueryResponse
+from core.auth import oauth2_scheme, require_permission
 from core.graph import compiled_graph
 from core.state import EstherState
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+_STRATEGY_NORM = {
+    "VisionFallback": "lookup",
+    "clarification": "lookup",
+}
+
 @router.post("/ask", response_model=QueryResponse, status_code=200, tags=["Question Answering"])
-async def ask(request: QueryRequest) -> QueryResponse:
+async def ask(
+    request: QueryRequest,
+    token: str = Depends(oauth2_scheme),
+    current_user: dict = Depends(require_permission("query_documents")),
+) -> QueryResponse:
     """v3.0 RAG query flow using LangGraph for modular state management."""
 
     request_start = time.perf_counter()
 
+    effective_tenant_id = request.tenant_id or current_user.get("tenant_id")
+    effective_user_role = (current_user.get("roles") or ["VIEWER"])[0]
+
     # 1. Assemble Initial State
     initial_state: EstherState = {
         # Input from request
-        "query":request.query,
-        "session_id":request.session_id,
-        "tenant_id":request.tenant_id,
-        "user_role":request.user_role or "employee",
-        "collection_name":request.collection_name,
-        "top_k":request.top_k or 6,
-        "min_score":request.min_score,
-        "document_id":request.document_id,
-        "file_name":request.file_name,
-        "source":request.source,
-        "document_type":request.document_type,
-        "tags":request.tags or [],
-        "metadata_filters":request.metadata_filters or {},
-        "allow_unfiltered_search":request.allow_unfiltered_search or False,
-        "include_context":request.include_context or False,
+        "query": request.query,
+        "session_id": request.session_id,
+        "tenant_id": effective_tenant_id,
+        "user_role": effective_user_role,
+        "collection_name": request.collection_name,
+        "top_k": request.top_k or 6,
+        "min_score": request.min_score,
+        "document_id": request.document_id,
+        "file_name": request.file_name,
+        "source": request.source,
+        "document_type": request.document_type,
+        "tags": request.tags or [],
+        "metadata_filters": request.metadata_filters or {},
+        "allow_unfiltered_search": request.allow_unfiltered_search or False,
+        "include_context": request.include_context or False,
         
         # Pipeline state — initialise empty
         "rewritten_query":None,
@@ -60,12 +73,16 @@ async def ask(request: QueryRequest) -> QueryResponse:
         "citation_map":{},
         "context_chunks":[],
         "matched_chunks":0,
-        "latency_ms":{"total":0,"router":0,"retrieval":0,"llm":0},
+        "latency_ms": {"total": 0, "router": 0, "retrieval": 0, "llm": 0},
+        "jwt_token": token,
+        "jwt_user_id": current_user.get("sub"),
     }
 
     # 2. Invoke Graph
     try:
         final_state = await compiled_graph.ainvoke(initial_state)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Graph invocation failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -82,7 +99,10 @@ async def ask(request: QueryRequest) -> QueryResponse:
         sources=                 final_state["sources"],
         context=                 final_state["context_chunks"] if final_state["include_context"] else None,
         intent=                  final_state["intent"],
-        strategy_used=           final_state["strategy_used"] or "lookup",
+        strategy_used=           _STRATEGY_NORM.get(
+            final_state.get("strategy_used") or "lookup",
+            final_state.get("strategy_used") or "lookup",
+        ),
         confidence=              final_state["confidence"] or "LOW",
         low_confidence_flag=     final_state["confidence"] == "LOW",
         escalated=               final_state["escalated"],
@@ -95,7 +115,8 @@ async def ask(request: QueryRequest) -> QueryResponse:
         llm_latency_ms=          final_state["latency_ms"].get("llm"),
         source_locations=        final_state["source_locations"],
         citation_map=            final_state["citation_map"],
-        query_id=                f"v3_{request.session_id or 'none'}", # Placeholder
+        query_id=                str(uuid.uuid4()),
+        query_rewritten=         final_state.get("rewritten_query"),
         filters_applied=         final_state["strict_filters"] or {},
         used_llm=                final_state["confidence"] in ("HIGH", "MEDIUM")
     )

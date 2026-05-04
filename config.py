@@ -40,6 +40,13 @@ class Settings(BaseSettings):
     # ── LLM ─────────────────────────────────────────────────────
     max_context_chars: int = 12_000
 
+    # ── PDF Storage ──────────────────────────────────────────────
+    pdf_storage_path: str = "./storage/documents"
+
+    # ── Auth ─────────────────────────────────────────────────────
+    auth_secret_key: str = "change-me-must-match-user-management-service"
+    user_management_url: str = "http://localhost:8001"
+
 
 @lru_cache()
 def get_settings() -> Settings:

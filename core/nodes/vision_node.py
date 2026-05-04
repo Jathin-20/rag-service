@@ -5,6 +5,7 @@ import fitz
 import logging
 from typing import Any
 from core.state import EstherState
+from config import get_settings
 from dependencies import get_vision_service, get_qdrant, get_ambiguity_detector, get_conversation_store
 
 logger = logging.getLogger(__name__)
@@ -34,15 +35,73 @@ def extract_vlm_page(response_text: str) -> int | None:
     match = re.search(r"PAGE\s+(\d+)", response_text, re.IGNORECASE)
     return int(match.group(1)) if match else None
 
+
+def _resolve_pdf_path(file_name: str, top_chunks: list[Any]) -> str:
+    """
+    Resolve the PDF file path using the centralized config constant.
+    Falls back to uploads/ if the config-based path does not exist (legacy compat).
+    """
+    settings = get_settings()
+    
+    # Extract tenant_id and document_id from chunk metadata
+    tenant_id = "default"
+    document_id = None
+    for chunk in top_chunks:
+        meta = chunk.metadata if hasattr(chunk, "metadata") else {}
+        tid = meta.get("tenant_id")
+        did = meta.get("document_id") or meta.get("doc_id")
+        if tid:
+            tenant_id = tid
+        if did:
+            document_id = did
+        if tid and did:
+            break
+    
+    # Primary path: config-based (matches ingest write path)
+    if document_id:
+        config_path = os.path.join(settings.pdf_storage_path, tenant_id, document_id, file_name)
+        if os.path.exists(config_path):
+            return config_path
+    
+    # Fallback: try the config base path with just tenant
+    fallback_tenant = os.path.join(settings.pdf_storage_path, tenant_id, file_name)
+    if os.path.exists(fallback_tenant):
+        return fallback_tenant
+    
+    # Legacy fallback: uploads/ directory (for pre-migration files)
+    legacy_path = os.path.join("uploads", file_name)
+    if os.path.exists(legacy_path):
+        logger.warning(
+            "PDF found in legacy 'uploads/' path — not in config-based storage. "
+            "Re-ingest this document to ensure vision fallback reliability."
+        )
+        return legacy_path
+    
+    # Nothing found — return the config-based path to produce a clear error
+    if document_id:
+        return os.path.join(settings.pdf_storage_path, tenant_id, document_id, file_name)
+    return os.path.join(settings.pdf_storage_path, tenant_id, file_name)
+
+
 async def vision_node(state: EstherState) -> EstherState:
     """
-    Wraps VisionFallbackService. 
-    Implements the triple-tier navigation loop (Suggested -> TOC -> Redir).
-    Records logs to logs/vlm.
+    Vision Fallback node — single-page-per-invocation design.
+
+    The LangGraph orchestrator owns iteration:
+      vision ─(found_pages)─→ search → generate → vision  (loop)
+      vision ─(confident_answer)─→ audit                   (success)
+      vision ─(exhausted)─→ audit                           (give up)
+
+    Each invocation:
+      1. Runs the ambiguity check (Recovery Path A).
+      2. Picks the next page to scan from the file map.
+      3. Calls the VLM on that page.
+      4. Sets `vision_outcome` for the graph router.
     """
     query = state.get("rewritten_query") or state.get("query")
     top_chunks = state.get("top_chunks", [])
     collection_name = state.get("collection_name")
+    current_steps = state.get("steps_taken", 0)
     
     vision_service = await get_vision_service()
     qdrant = await get_qdrant()
@@ -72,14 +131,16 @@ async def vision_node(state: EstherState) -> EstherState:
             "confidence": "MEDIUM",
             "escalated": False,
             "strategy_used": "clarification",
-            "steps_taken": 0
+            "vision_outcome": "confident_answer",  # route to audit
+            "steps_taken": current_steps
         }
 
-    # ── 5.2. Vision Fallback (Recovery Path B) ──
+    # ── 5.2. Vision Fallback (Recovery Path B) — single page scan ──
     vlm_log_lines = [
         "="*70,
         " ⛑️ [VISION FALLBACK INITIATED]",
         f" - Query........: {query}",
+        f" - Steps taken..: {current_steps}",
         "="*70
     ]
     
@@ -93,108 +154,114 @@ async def vision_node(state: EstherState) -> EstherState:
         if pg and pg not in file_map[fn] and pg > 0:
             file_map[fn].append(pg)
 
-    vlm_success = False
-    pages_scanned_count = 0
-    
-    # Initialize return variables to prevent UnboundLocalError if loop finishes without success
+    # Default return values (exhausted case)
     answer_text = state.get("answer_text", "No answer found through vision fallback.")
     confidence = state.get("confidence", "LOW")
-    escalated = state.get("escalated", True)
+    escalated = True
     strategy_used_name = "VisionFallback"
     source_locations = state.get("source_locations", [])
     citation_map = state.get("citation_map", {})
+    vision_outcome = "exhausted"
+    discovered_pages: list[int] = list(state.get("vision_pages_discovered", []))
     
     for file_name, suggested_pages in file_map.items():
-        if vlm_success: break
-        
-        file_path = os.path.join("uploads", file_name)
-        msg = f" 🔍 [Discovery Mode] Scanning file: {file_name}"
+        # ── Resolve PDF path using centralized config (C-4 fix) ──
+        file_path = _resolve_pdf_path(file_name, top_chunks)
+        msg = f" 🔍 [Discovery Mode] Scanning file: {file_name} at {file_path}"
         logger.info(msg); vlm_log_lines.append(msg)
 
-        pages_to_check = suggested_pages[:3]
-        scanned_pages = set()
-        toc_added = False
-        jump_count = 0
+        # Pick the first unscanned page
+        page_num = None
+        for pg in suggested_pages:
+            page_num = pg
+            break
         
-        # Plan says "refusal at steps_taken >= 4" so we cap jump_count at 4
-        while pages_to_check and jump_count < 4:
-            page_num = pages_to_check.pop(0)
-            if page_num in scanned_pages: continue
-            scanned_pages.add(page_num)
-            jump_count += 1
-            pages_scanned_count += 1
-            
-            msg = f" 📸 [Vision Scanner] Analyzing Page {page_num} of {file_name}..."
+        if page_num is None:
+            msg = f" ⚠️ [Vision SKIP] No pages available for {file_name}"
+            logger.info(msg); vlm_log_lines.append(msg)
+            continue
+        
+        msg = f" 📸 [Vision Scanner] Analyzing Page {page_num} of {file_name}..."
+        logger.info(msg); vlm_log_lines.append(msg)
+        
+        base64_img = await get_page_image_base64(file_path, page_num)
+        if not base64_img:
+            msg = f" ⚠️ [Vision ERROR] Image rendering failed for Page {page_num}"
+            logger.error(msg); vlm_log_lines.append(msg)
+            # Try TOC fallback
+            toc_page = await qdrant.get_toc_page(collection_name, file_name)
+            if toc_page:
+                discovered_pages.append(toc_page)
+                vision_outcome = "found_pages"
+                msg = f" 🧭 [TOC Found] Will re-retrieve with page hint: {toc_page}"
+                logger.info(msg); vlm_log_lines.append(msg)
+            break
+
+        v_answer, v_conf = await vision_service.execute(query, base64_img)
+        
+        if v_conf == "HIGH":
+            # ── SUCCESS ──
+            msg = f" ✅ [Vision SUCCESS] Answer found on Page {page_num}."
             logger.info(msg); vlm_log_lines.append(msg)
             
-            base64_img = await get_page_image_base64(file_path, page_num)
-            if not base64_img:
-                msg = f" ⚠️ [Vision ERROR] Image rendering failed for Page {page_num}"; logger.error(msg); vlm_log_lines.append(msg)
-                continue
+            answer_text = v_answer
+            confidence = "HIGH"
+            escalated = False
+            vision_outcome = "confident_answer"
 
-            v_answer, v_conf = await vision_service.execute(query, base64_img)
-            
-            if v_conf == "HIGH":
-                msg = f" ✅ [Vision SUCCESS] Answer found on Page {page_num}."
+            # Override source attribution
+            doc_id = top_chunks[0].metadata.get("document_id") or top_chunks[0].metadata.get("doc_id") or "unknown"
+            source_locations = [{
+                "citation_index": 1,
+                "chunk_index": 0,
+                "page_number": page_num,
+                "section_heading": None,
+                "file_name": file_name,
+                "document_id": doc_id,
+                "score": 1.0,
+                "chunk_preview": f"[VLM] Full page {page_num} analysis",
+                "is_primary": True,
+                "bounding_box": {"x0": 0, "y0": 0, "x1": 1, "y1": 1},
+            }]
+            citation_map = {}
+            break
+        
+        elif v_conf == "REDIR":
+            # ── VLM found a page reference — hand back to the orchestrator ──
+            target_page = extract_vlm_page(v_answer)
+            if target_page:
+                msg = f" 🔄 [Vision REDIRECTION] VLM found reference pointing to Page {target_page}. Handing back to search."
                 logger.info(msg); vlm_log_lines.append(msg)
-                
-                answer_text = v_answer
-                confidence = "HIGH"
-                escalated = False
-                strategy_used_name = "VisionFallback"
-                vlm_success = True
-
-                # Override source attribution
-                doc_id = top_chunks[0].metadata.get("document_id") or top_chunks[0].metadata.get("doc_id") or "unknown"
-                source_locations = [{
-                    "citation_index": 1,
-                    "chunk_index": 0,
-                    "page_number": page_num,
-                    "section_heading": None,
-                    "file_name": file_name,
-                    "document_id": doc_id,
-                    "score": 1.0,
-                    "chunk_preview": f"[VLM] Full page {page_num} analysis",
-                    "is_primary": True,
-                    "bounding_box": {"x0": 0, "y0": 0, "x1": 1, "y1": 1},
-                }]
-                citation_map = {}
-                break
-            
-            elif v_conf == "REDIR":
-                target_page = extract_vlm_page(v_answer)
-                if target_page and target_page not in scanned_pages:
-                    msg = f" 🔄 [Vision REDIRECTION] VLM found reference pointing to Page {target_page}. Jumping..."
-                    logger.info(msg); vlm_log_lines.append(msg)
-                    pages_to_check.insert(0, target_page)
-                else:
-                    msg = f" ❌ [Vision DEAD END] VLM pointed to Page {target_page} but it was already scanned or invalid."
-                    logger.info(msg); vlm_log_lines.append(msg)
-            
-            # Tier 2: If Tier 1 exhausted, check the TOC using metadata
-            if not pages_to_check and not vlm_success and not toc_added:
-                msg = f" 🗺️ [TOC Fallback] RAG-suggested pages exhausted. Searching for Document TOC..."
+                discovered_pages.append(target_page)
+                vision_outcome = "found_pages"
+            else:
+                msg = f" ❌ [Vision DEAD END] VLM returned REDIR but no parseable page number."
                 logger.info(msg); vlm_log_lines.append(msg)
-                toc_page = await qdrant.get_toc_page(collection_name, file_name)
-                if toc_page and toc_page not in scanned_pages:
-                    msg = f" 🧭 [TOC Found] Jumping to Page {toc_page} to find navigation links."
-                    logger.info(msg); vlm_log_lines.append(msg)
-                    pages_to_check.append(toc_page)
-                else:
-                    msg = f" ⚠️ [TOC Missing] No 'is_toc' tag found. Attempting hardcoded Page 2 sweep..."
-                    logger.info(msg); vlm_log_lines.append(msg)
-                    if 2 not in scanned_pages: pages_to_check.append(2)
-                toc_added = True
+            break
+        
+        else:
+            # LOW / no answer on this page — try TOC as a last resort
+            toc_page = await qdrant.get_toc_page(collection_name, file_name)
+            if toc_page:
+                discovered_pages.append(toc_page)
+                vision_outcome = "found_pages"
+                msg = f" 🧭 [TOC Fallback] Handing TOC page {toc_page} back to search."
+                logger.info(msg); vlm_log_lines.append(msg)
+            else:
+                msg = f" 🛑 [Vision EXHAUSTED] No answer, no redirection, no TOC for {file_name}."
+                logger.info(msg); vlm_log_lines.append(msg)
+            break
 
-        if not vlm_success:
-            msg = f" 🛑 [Vision TERMINATED] All navigation paths in {file_name} failed."
-            logger.info(msg); vlm_log_lines.append(msg)
-            vlm_log_lines.append("="*70)
+    if vision_outcome == "exhausted":
+        msg = " 🛑 [Vision TERMINATED] All navigation paths failed."
+        logger.info(msg); vlm_log_lines.append(msg)
+    
+    vlm_log_lines.append("="*70)
 
-    # Save to isolated file
+    # Save VLM log to isolated file
     try:
-        is_ultimate_failure = not vlm_success
-        log_subdir = os.path.join("logs", "vlm", "failures") if is_ultimate_failure else os.path.join("logs", "vlm")
+        is_failure = vision_outcome == "exhausted"
+        log_subdir = os.path.join("logs", "vlm", "failures") if is_failure else os.path.join("logs", "vlm")
         os.makedirs(log_subdir, exist_ok=True)
         
         vlm_log_path = os.path.join(log_subdir, f"vlm_session_{state.get('session_id', 'none')}.log")
@@ -210,5 +277,8 @@ async def vision_node(state: EstherState) -> EstherState:
         "strategy_used": strategy_used_name,
         "source_locations": source_locations,
         "citation_map": citation_map,
-        "steps_taken": pages_scanned_count
+        "vision_outcome": vision_outcome,
+        "vision_pages_discovered": discovered_pages,
+        "steps_taken": current_steps + 1,
     }
+

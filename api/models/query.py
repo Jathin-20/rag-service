@@ -16,7 +16,7 @@ class QueryRequest(BaseModel):
     source: str | None = Field(default=None, max_length=128)
     document_type: str | None = Field(default=None, max_length=128)
     tags: list[str] | None = None
-    metadata_filters: dict[str, Any] | None = None
+    metadata_filters: dict[str, Any] | None = Field(default=None, alias="metadata_filter")
     allow_unfiltered_search: bool = Field(default=False, alias="allow_unfiltered")
     include_context: bool = False
     session_id: str | None = None
@@ -72,8 +72,8 @@ class QueryResponse(BaseModel):
     # v3.0 Observability Fields
     query_id: str
     query_rewritten: str | None = None
-    intent: Literal["LOOKUP", "AGGREGATION", "COMPARISON"]
-    strategy_used: Literal["lookup", "aggregation", "comparison", "VisionFallback", "clarification"]
+    intent: Literal["LOOKUP", "AGGREGATION", "COMPARISON", "SUMMARY"]
+    strategy_used: Literal["lookup", "aggregation", "comparison", "summary", "VisionFallback", "clarification"]
     confidence: Literal["HIGH", "MEDIUM", "LOW"]
     low_confidence_flag: bool
     escalated: bool

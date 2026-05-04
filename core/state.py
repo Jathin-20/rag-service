@@ -4,8 +4,8 @@ class EstherState(TypedDict):
     # Input from request
     query:                   str
     session_id:              str | None
-    tenant_id:               str
-    user_role:               str
+    tenant_id:               str | None
+    user_role:               str | None
     collection_name:         str
     top_k:                   int
     min_score:               float | None
@@ -39,7 +39,9 @@ class EstherState(TypedDict):
     # Vision stage
     pages_to_scan:           list[int]
     vision_answer:           str | None
-    steps_taken:             int                  # hard stop at 4
+    vision_outcome:          str | None           # confident_answer | found_pages | exhausted
+    vision_pages_discovered: list[int]            # pages found by VLM redirection
+    steps_taken:             int                  # hard stop at 6 (total across graph iterations)
 
     # Response assembly
     final_answer:            str | None
@@ -51,3 +53,7 @@ class EstherState(TypedDict):
     context_chunks:          list[Any]
     matched_chunks:          int
     latency_ms:              dict                 # keys: total, router, retrieval, llm
+
+    # Auth
+    jwt_token:               str | None
+    jwt_user_id:             str | None

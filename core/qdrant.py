@@ -12,7 +12,6 @@ class QdrantManager:
 
     DENSE_VECTOR_NAME = "all-MiniLM-L6-v2"
     SPARSE_VECTOR_NAME = "bm25"
-    LATE_VECTOR_NAME = "colbertv2.0"
 
     def __init__(self, host: str = "localhost", port: int = 6333) -> None:
         self._client = QdrantClient(host=host, port=port)
@@ -39,19 +38,15 @@ class QdrantManager:
     # ── collection management ───────────────────────────────────
 
     def create_collection_if_not_exists(
-        self, name: str, dense_dim: int = 384, late_dim: int = 384
+        self, name: str, dense_dim: int = 384
     ) -> None:
-        """Idempotently create a collection with dense, sparse, and late vectors."""
+        """Idempotently create a collection with dense and sparse vectors."""
         try:
             self._client.create_collection(
                 collection_name=name,
                 vectors_config={
                     self.DENSE_VECTOR_NAME: models.VectorParams(
                         size=dense_dim,
-                        distance=models.Distance.COSINE,
-                    ),
-                    self.LATE_VECTOR_NAME: models.VectorParams(
-                        size=late_dim,
                         distance=models.Distance.COSINE,
                     ),
                 },
@@ -116,6 +111,8 @@ class QdrantManager:
                 ),
                 wait=True,
             )
+
+        await asyncio.to_thread(_delete)
 
     async def delete_by_filename(
         self, collection_name: str, file_name: str, tenant_id: str | None = None
@@ -242,7 +239,7 @@ class QdrantManager:
             payloads.sort(key=lambda x: x.get("chunk_index", 0))
             return payloads
 
-        await asyncio.to_thread(_scroll)
+        return await asyncio.to_thread(_scroll)
 
     async def get_toc_page(self, collection_name: str, file_name: str) -> int | None:
         """Find the page number marked as is_toc for a given file."""

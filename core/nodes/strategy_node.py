@@ -2,7 +2,7 @@ import logging
 from typing import Any
 from opentelemetry import trace
 from core.state import EstherState
-from dependencies import get_new_reranker, get_embedder, get_searcher, get_qdrant, get_llm
+from dependencies import get_reranker, get_embedder, get_searcher, get_qdrant, get_llm
 from services.chunking.base import ScoredChunk
 from services.routing.strategies.lookup import LookupStrategy
 from services.routing.strategies.aggregation import AggregationStrategy
@@ -23,11 +23,11 @@ async def strategy_node(state: EstherState) -> EstherState:
     collection_name = state.get("collection_name")
     top_k = state.get("top_k", 6)
     
-    reranker = await get_new_reranker()
+    reranker = await get_reranker()
     qdrant = await get_qdrant()
     
     # 1. Strategy Dispatch
-    if intent == "AGGREGATION":
+    if intent in ("AGGREGATION", "SUMMARY"):
         strategy = AggregationStrategy(reranker=reranker)
         context_data = await strategy.execute(
             query=query,

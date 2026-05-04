@@ -12,6 +12,9 @@ from uuid import uuid4
 from fastapi import APIRouter, File, Form, UploadFile, Depends, HTTPException
 from qdrant_client.http import models as qmodels
 
+from config import get_settings
+from core.auth import require_permission
+
 from api.models.ingest import IngestResponse
 from dependencies import (
     get_adi_extractor,
@@ -38,6 +41,7 @@ async def upload_azure_chunked(
     tags: str | None = Form(default=None),
     metadata_json: str | None = Form(default=None),
     file: UploadFile = File(...),
+    current_user: dict = Depends(require_permission("upload_documents")),
     adi_extractor: ADIExtractor = Depends(get_adi_extractor),
     embedder: EmbeddingEncoder = Depends(get_embedder),
     qdrant: QdrantManager = Depends(get_qdrant),
@@ -57,7 +61,7 @@ async def upload_azure_chunked(
     if not collection_name_clean:
         raise HTTPException(status_code=400, detail="collection_name is required.")
 
-    tenant_id_clean = _clean_optional_text(tenant_id)
+    tenant_id_clean = _clean_optional_text(tenant_id) or current_user.get("tenant_id")
     document_id_clean = _clean_optional_text(document_id) or str(uuid4())
     document_type_clean = _clean_optional_text(document_type)
     source_clean = _clean_optional_text(source) or "azure_upload"
@@ -74,7 +78,8 @@ async def upload_azure_chunked(
 
         # ── 1b. Store original PDF for source attribution endpoint ───
         original_filename = file.filename or "upload.pdf"
-        storage_dir = Path("./storage/documents") / (tenant_id_clean or "default") / document_id_clean
+        settings = get_settings()
+        storage_dir = Path(settings.pdf_storage_path) / (tenant_id_clean or "default") / document_id_clean
         storage_dir.mkdir(parents=True, exist_ok=True)
         storage_dest = storage_dir / original_filename
         try:
@@ -116,10 +121,9 @@ async def upload_azure_chunked(
                 continue
 
             content_text = chunk.text.strip() if chunk.text else ""
-            # Prose noise filters (B5 standard)
-            if len(content_text) < 50:
-                continue
-            if re.fullmatch(r'[A-Z\s\-\*]{1,6}', content_text):
+            # Prose noise filters (M-2 fix: lowered from 50 to 10 chars
+            # to preserve short but meaningful content like "Deductible: $500")
+            if len(content_text) < 10:
                 continue
 
             filtered_chunks.append(chunk)
@@ -132,7 +136,7 @@ async def upload_azure_chunked(
         # Final texts come directly from pre-built chunks (already contextualized)
         final_texts: list[str] = [chunk.text for chunk in chunks]
 
-        dense, _, late = await embedder.embed_documents(final_texts)
+        dense, _ = await embedder.embed_documents(final_texts)
         # Note: sparse vectors are generated internally in embed_documents
         # but here we generate them per text for consistency with the snippet logic
         # as the snippet suggests potential individual embedding calls.
@@ -152,7 +156,6 @@ async def upload_azure_chunked(
                 id=str(uuid4()),
                 vector={
                     QdrantManager.DENSE_VECTOR_NAME: dense[i],
-                    QdrantManager.LATE_VECTOR_NAME: late[i],
                     QdrantManager.SPARSE_VECTOR_NAME: sparse_vec,
                 },
                 payload={
